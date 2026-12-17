@@ -3,7 +3,7 @@ import requests
 from frappe import _
 from frappe.model.document import Document
 from frappe.utils import add_to_date, get_datetime
-from frappe.utils.password import get_decrypted_password
+from frappe.utils.password import get_decrypted_password, set_encrypted_password
 from requests.auth import HTTPBasicAuth
 
 from ...utils.utils import create_payment_gateway, create_payment_gateway_account, sanitize_mobile_number
@@ -37,20 +37,32 @@ class NCBAPaybillSettings(Document):
 			frappe.log_error(title="NCBA STK Token Error", message=str(e))
 			return None
 
-		if response.status_code == 200:
-			data = response.json()
-			self.stk_access_token = data.get("access_token")
-			self.stk_expires_in = data.get("expires_in", 18000)
-			self.stk_token_expiry = add_to_date(frappe.utils.now(), seconds=self.stk_expires_in)
-			self.save(ignore_permissions=True)
-			frappe.db.commit()
-			return data.get("access_token")
+		try:
+			data = response.json() if response.status_code == 200 else None
+		except ValueError:
+			data = None
 
-		frappe.log_error(
-			title="NCBA STK Token Error",
-			message=f"Status: {response.status_code}, Response: {response.text}",
+		token = (data or {}).get("access_token") if isinstance(data, dict) else None
+		if not token:
+			frappe.log_error(
+				title="NCBA STK Token Error",
+				message=f"Status: {response.status_code}, Headers: {dict(response.headers)}, "
+				f"Response: {response.text[:2000] or '<empty body>'}",
+			)
+			return None
+
+		expires_in = frappe.utils.cint(data.get("expires_in")) or 18000
+		expiry = add_to_date(frappe.utils.now(), seconds=expires_in)
+		set_encrypted_password(self.doctype, self.name, token, "stk_access_token")
+		frappe.db.set_single_value(
+			self.doctype,
+			{"stk_access_token": "*" * len(token), "stk_expires_in": expires_in, "stk_token_expiry": expiry},
+			update_modified=False,
 		)
-		return None
+		self.stk_access_token = "*" * len(token)
+		self.stk_expires_in = expires_in
+		self.stk_token_expiry = expiry
+		return token
 
 	def request_for_payment(self, **kwargs):
 		args = frappe._dict(kwargs)

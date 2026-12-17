@@ -29,8 +29,17 @@ def generate_ncba_stk_push(stk_request, settings):
 		"TransactionType": "CustomerPayBillOnline",
 	}
 
-	response = requests.post(url, headers=headers, json=payload, timeout=30)
-	response_json = response.json()
+	try:
+		response = requests.post(url, headers=headers, json=payload, timeout=30)
+	except requests.exceptions.RequestException as e:
+		stk_request.status = "Failed"
+		stk_request.error_message = f"Could not reach NCBA: {e}"
+		frappe.log_error(title="NCBA STK Push Failed", message=f"Connection error: {e!r}")
+		stk_request.save(ignore_permissions=True)
+		frappe.db.commit()
+		return
+
+	response_json = _safe_json(response)
 
 	stk_request.transaction_id = response_json.get("TransactionID")
 	stk_request.status_code = response_json.get("StatusCode")
@@ -41,13 +50,37 @@ def generate_ncba_stk_push(stk_request, settings):
 		stk_request.status = "In Progress"
 	else:
 		stk_request.status = "Failed"
-		stk_request.error_message = response_json.get("StatusDescription", response.text)
+		stk_request.error_message = response_json.get("StatusDescription") or (
+			f"Unexpected response from NCBA (HTTP {response.status_code})"
+		)
 		frappe.log_error(
 			title="NCBA STK Push Failed",
-			message=f"Status: {response.status_code}, Response: {response.text}",
+			message=f"Status: {response.status_code}, Headers: {dict(response.headers)}, "
+			f"Response: {response.text[:2000] or '<empty body>'}",
 		)
 
 	stk_request.save(ignore_permissions=True)
+	frappe.db.commit()
+
+
+PENDING_QUERY_DESCRIPTIONS = (
+	"error occurred while processing query",
+	"still under processing",
+)
+
+STALE_AFTER_MINUTES = 30
+
+
+def _safe_json(response):
+	try:
+		data = response.json()
+	except ValueError:
+		return {}
+	return data if isinstance(data, dict) else {}
+
+
+def _update_stk(stk_request, values):
+	stk_request.db_set(values)
 	frappe.db.commit()
 
 
@@ -82,18 +115,14 @@ def query_ncba_stk_status(stk_request):
 		response = requests.post(url, headers=headers, json=payload, timeout=60)
 	except requests.exceptions.Timeout:
 		# Transient: keep In Progress so the next poll retries
-		stk_request.query_checked_at = frappe.utils.now()
-		stk_request.save(ignore_permissions=True)
-		frappe.db.commit()
+		_update_stk(stk_request, {"query_checked_at": frappe.utils.now()})
 		frappe.log_error(
 			title="NCBA STK Query Timeout",
 			message=f"Timeout querying TransactionID={stk_request.transaction_id}",
 		)
 		return
 	except requests.exceptions.RequestException as e:
-		stk_request.query_checked_at = frappe.utils.now()
-		stk_request.save(ignore_permissions=True)
-		frappe.db.commit()
+		_update_stk(stk_request, {"query_checked_at": frappe.utils.now()})
 		frappe.log_error(
 			title="NCBA STK Query Connection Error",
 			message=f"TransactionID={stk_request.transaction_id} | {e}",
@@ -103,35 +132,36 @@ def query_ncba_stk_status(stk_request):
 	try:
 		result = response.json()
 	except ValueError:
+		result = None
+	if not isinstance(result, dict):
 		frappe.log_error(
 			title="NCBA STK Query Invalid JSON",
-			message=f"TransactionID={stk_request.transaction_id} | {response.text}",
+			message=f"TransactionID={stk_request.transaction_id} | HTTP {response.status_code} | "
+			f"{response.text[:2000] or '<empty body>'}",
 		)
 		return
 
 	status = (result.get("status") or "").upper()
 	description = result.get("description") or ""
 
-	stk_request.query_status = status
-	stk_request.query_description = description
-	stk_request.query_checked_at = frappe.utils.now()
+	values = {
+		"query_status": status,
+		"query_description": description,
+		"query_checked_at": frappe.utils.now(),
+	}
 
-	# NCBA returns FAILED + "Error occurred while processing query" transiently
-	# while the transaction is still being processed. Treat it as pending so
-	# polling continues, instead of marking the request permanently Failed.
-	transient_error = (
-		status == "FAILED"
-		and "error occurred while processing query" in description.lower()
-	)
+	pending = status == "FAILED" and any(p in description.lower() for p in PENDING_QUERY_DESCRIPTIONS)
 
 	if status == "SUCCESS":
-		stk_request.status = "Completed"
-	elif status == "FAILED" and not transient_error:
-		stk_request.status = "Failed"
-		stk_request.error_message = description
+		values["status"] = "Completed"
+	elif status == "FAILED" and not pending:
+		if frappe.db.get_value("NCBA STK Request", stk_request.name, "status") == "Completed":
+			stk_request.status = "Completed"
+			return
+		values["status"] = "Failed"
+		values["error_message"] = description
 
-	stk_request.save(ignore_permissions=True)
-	frappe.db.commit()
+	_update_stk(stk_request, values)
 
 
 def poll_pending_ncba_stk_requests():
@@ -162,9 +192,6 @@ def poll_pending_ncba_stk_requests():
 		limit_page_length=50,
 	)
 
-	if not pending:
-		return
-
 	for row in pending:
 		try:
 			stk_request = frappe.get_doc("NCBA STK Request", row.name)
@@ -174,3 +201,48 @@ def poll_pending_ncba_stk_requests():
 				frappe.get_traceback(),
 				f"NCBA STK Background Poll Error: {row.name}",
 			)
+
+	try:
+		expire_stale_ncba_stk_requests()
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "NCBA STK Expire Stale Error")
+
+
+def expire_stale_ncba_stk_requests():
+	cutoff = frappe.utils.add_to_date(frappe.utils.now(), minutes=-STALE_AFTER_MINUTES)
+	stale = frappe.get_all(
+		"NCBA STK Request",
+		filters={"status": "In Progress", "docstatus": 1, "creation": ("<", cutoff)},
+		fields=["name", "reference_name", "amount"],
+		order_by="creation asc",
+		limit_page_length=200,
+	)
+
+	for row in stale:
+		status, message = "Failed", f"No final status from NCBA within {STALE_AFTER_MINUTES} minutes"
+		if row.reference_name and _has_matching_ncba_payment(row.reference_name, row.amount):
+			already_completed = frappe.db.exists(
+				"NCBA STK Request",
+				{"reference_name": row.reference_name, "status": "Completed", "docstatus": 1},
+			)
+			if not already_completed:
+				status, message = "Completed", None
+
+		frappe.db.set_value(
+			"NCBA STK Request", row.name, {"status": status, "error_message": message}
+		)
+
+	if stale:
+		frappe.db.commit()
+
+
+def _has_matching_ncba_payment(reference_name, amount):
+	for row in frappe.get_all(
+		"NCBA Payment Transaction",
+		filters={"narrative": reference_name, "docstatus": 1},
+		fields=["amount"],
+		limit_page_length=10,
+	):
+		if round(float(row.amount or 0)) == round(float(amount or 0)):
+			return True
+	return False
